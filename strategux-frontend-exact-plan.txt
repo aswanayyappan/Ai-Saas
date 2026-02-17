@@ -1,0 +1,449 @@
+
+STRATEGUX AI
+Exact Frontend Integration Plan
+React (Vite) · Tailwind CSS · shadcn/ui · Groq AI SSE · WebSocket Portfolio · JWT
+
+Based on actual Master Plan v1.0.0  |  Stack: Node.js + Fastify + PostgreSQL + Redis + RabbitMQ + Groq (Llama 3.3-70B)
+API Gateway: http://localhost:3000  |  Frontend Dev: http://localhost:5173
+
+01  Real Backend — System Reference
+This section is the single source of truth for all backend ports, endpoints, and infrastructure that the React frontend must connect to. Every implementation detail in this document references these exact values.
+
+1.1  Microservices & Ports
+
+1.2  Infrastructure Addresses
+
+1.3  Key API Patterns (From Master Plan)
+
+
+02  Project Setup & Configuration
+
+2.1  Scaffold & Install
+npm create vite@latest strategux-frontend -- --template react-ts
+cd strategux-frontend
+
+# Core
+npm install react-router-dom@6 axios zustand @tanstack/react-query
+
+# UI
+npm install tailwindcss @tailwindcss/vite lucide-react
+npx shadcn@latest init
+
+# Forms & Validation
+npm install react-hook-form zod @hookform/resolvers
+
+# Charts
+npm install recharts
+
+# Dev & Testing
+npm install -D vitest @playwright/test @testing-library/react
+
+2.2  Environment Variables (.env)
+  Create .env in project root. These match the backend Master Plan exactly.  
+
+# .env
+VITE_API_BASE_URL=http://localhost:3000
+VITE_WS_URL=ws://localhost:3000/ws/dashboard
+VITE_SWAGGER_URL=http://localhost:3000/docs
+VITE_APP_NAME=Strategux AI
+
+2.3  Generate Typed API Client from Swagger
+  Run this after the backend is running. Generates TypeScript types from the live /docs/json endpoint.  
+
+npx openapi-typescript-codegen \
+  --input http://localhost:3000/docs/json \
+  --output ./src/client \
+  --client axios
+This produces typed request functions under /src/client. Use these directly or wrap them in your API modules. Re-run whenever the backend API changes.
+
+
+03  Folder Structure
+Organized by feature domain. Each feature owns its pages, components, hooks, and types. Nothing is shared unless it is truly reusable.
+
+/src
+  /api                      <- One file per backend service
+    auth.api.ts             <- /api/auth/* endpoints
+    startup.api.ts          <- /api/startup/* endpoints
+    analysis.api.ts         <- /api/analysis/* endpoints (SSE trigger)
+    founder.api.ts          <- /api/founder/* endpoints
+    investor.api.ts         <- /api/investor/* endpoints (valuation, why-invest, ROI)
+    portfolio.api.ts        <- /api/portfolio/* endpoints
+    ai.api.ts               <- /api/ai/jobs/* (fetch final AI results)
+    admin.api.ts            <- /api/admin/* endpoints
+
+  /components
+    /ui                     <- shadcn/ui primitives (Button, Card, Badge, Table...)
+    /common                 <- Navbar, Sidebar, PageHeader, RBACGate, UpgradeModal
+    /charts                 <- ROIChart, PortfolioLineChart, RadarCompareChart
+    /ai                     <- AiStreamBox, StreamingText, AiProgressBar, JobHistoryList
+
+  /features
+    /auth                   <- LoginPage, SignupPage, useAuthInit hook
+    /founder                <- FounderDashboard, AnalyzePage, CapabilityPage
+    /investor               <- InvestorDashboard, MatchingPage, WhyInvestPage, SimulatorPage
+    /portfolio              <- PortfolioOverview, CompareStartups, LiveDashboard (WS)
+    /admin                  <- AdminDashboard, UsersPage, JobMonitorPage, ServicesPage
+
+  /hooks
+    useSSE.ts               <- EventSource hook for ALL AI streaming
+    usePortfolioWS.ts       <- WebSocket hook for /ws/dashboard
+    useAuth.ts              <- Auth state helpers
+    useDebounce.ts          <- 300ms input debounce
+    useErrorHandler.ts      <- Parse { error, message, statusCode } from API
+
+  /store                    <- Zustand stores
+    auth.store.ts           <- { accessToken, refreshToken, user, isAuthenticated }
+    ai.store.ts             <- { activeJobId, streamedText, status, progress }
+    portfolio.store.ts      <- { liveData, wsStatus, ranking }
+    ui.store.ts             <- { sidebarOpen, activeModal, globalLoading }
+    notification.store.ts   <- { alerts[], unreadCount }
+
+  /router
+    index.tsx               <- All routes defined here
+    ProtectedRoute.tsx      <- Role + tier guard
+    layouts/                <- FounderLayout, InvestorLayout, AdminLayout, AuthLayout
+
+  /lib
+    axios.ts                <- Axios instance + interceptors
+    queryClient.ts          <- TanStack Query config
+    utils.ts                <- cn(), formatCurrency(), formatDate()
+
+  /types                    <- TypeScript interfaces matching backend schemas
+  /constants                <- API_ROUTES, WS_EVENTS, QUERY_KEYS, TIER definitions
+  /client                   <- Auto-generated from Swagger (openapi-typescript-codegen)
+
+
+04  Authentication — Exact Implementation
+Matches the backend auth-service on port 3001 exactly. Tokens stored in memory. Refresh token in httpOnly cookie. Silent refresh via Axios interceptor.
+
+4.1  Auth API Endpoints (from Master Plan)
+
+4.2  Axios Instance — JWT + Silent Refresh
+// lib/axios.ts
+import axios from "axios";
+import { useAuthStore } from "@/store/auth.store";
+
+export const api = axios.create({
+  baseURL: import.meta.env.VITE_API_BASE_URL, // http://localhost:3000
+  withCredentials: true, // send httpOnly cookie with refreshToken
+});
+
+// Attach JWT token to every request
+api.interceptors.request.use((config) => {
+  const token = useAuthStore.getState().accessToken;
+  if (token) config.headers.Authorization = `Bearer ${token}`;
+  return config;
+});
+
+// Silent refresh on 401
+api.interceptors.response.use(null, async (error) => {
+  const { statusCode } = error.response?.data ?? {};
+  if (statusCode === 401 && !error.config._retry) {
+    error.config._retry = true;
+    try {
+      const { refreshToken } = useAuthStore.getState();
+      const res = await api.post("/api/auth/refresh", { refreshToken });
+      useAuthStore.getState().setAccessToken(res.data.token);
+      return api(error.config); // retry original request
+    } catch {
+      useAuthStore.getState().logout(); // refresh also failed → logout
+    }
+  }
+  return Promise.reject(error);
+});
+
+4.3  Auth Zustand Store
+// store/auth.store.ts
+interface AuthState {
+  accessToken:   string | null;
+  refreshToken:  string | null; // also in httpOnly cookie if possible
+  user:          { id: string; email: string; role: "founder"|"investor"|"admin"; tier: "free"|"premium" } | null;
+  isAuthenticated: boolean;
+  setAccessToken:  (token: string) => void;
+  setUser:         (user: User, token: string, refreshToken: string) => void;
+  logout:          () => void; // clears all state
+}
+
+4.4  Error Handling (Standard Backend Format)
+// hooks/useErrorHandler.ts
+// Backend always returns: { error: string, message: string, statusCode: number }
+
+export const handleApiError = (error: AxiosError) => {
+  const data = error.response?.data as { error: string; message: string; statusCode: number };
+  if (data?.statusCode === 401) return "Session expired — please login again";
+  if (data?.statusCode === 403) return "403:UPGRADE"; // trigger UpgradeModal
+  if (data?.statusCode === 429) return "Rate limit — please wait and retry";
+  return data?.message ?? "Something went wrong";
+};
+
+
+05  SSE Streaming — Exact AI Integration
+Based directly on the Frontend Integration Guide. The backend triggers analysis via POST, returns a streamUrl, and the frontend opens an EventSource on that URL. Tokens stream in real-time. A done event signals completion.
+
+5.1  Exact SSE Flow (From Integration Guide)
+  Step 1: POST /api/analysis/:type/:startupId  →  { jobId, streamUrl }  
+  Step 2: new EventSource("http://localhost:3000" + streamUrl)  
+  Step 3: onmessage → parse token → append to UI  
+  Step 4: addEventListener("done") → close EventSource  
+  Step 5: GET /api/ai/jobs/:jobId → fetch final structured JSON result  
+
+5.2  Analysis Types & Trigger Endpoints
+
+5.3  useSSE Hook — Exact Integration Guide Pattern
+// hooks/useSSE.ts
+import { useState, useEffect, useRef } from "react";
+
+type SSEStatus = "idle" | "streaming" | "done" | "error";
+
+export const useSSE = (streamUrl: string | null) => {
+  const [text, setText] = useState("");
+  const [status, setStatus] = useState<SSEStatus>("idle");
+  const esRef = useRef<EventSource | null>(null);
+
+  useEffect(() => {
+    if (!streamUrl) return;
+    setText(""); // reset on new stream
+    setStatus("streaming");
+
+    // Exact pattern from Frontend Integration Guide
+    const es = new EventSource(`${import.meta.env.VITE_API_BASE_URL}${streamUrl}`);
+    esRef.current = es;
+
+    es.onmessage = (event) => {
+      const token = JSON.parse(event.data); // backend sends JSON
+      setText((prev) => prev + token);
+    };
+
+    es.addEventListener("done", () => {
+      setStatus("done");
+      es.close();
+    });
+
+    es.onerror = (err) => {
+      console.error("Stream error", err);
+      setStatus("error");
+      es.close();
+    };
+
+    return () => { es.close(); }; // cleanup on unmount
+  }, [streamUrl]);
+
+  const cancel = () => { esRef.current?.close(); setStatus("idle"); };
+  const reset  = () => { setText(""); setStatus("idle"); };
+  return { text, status, cancel, reset };
+};
+
+5.4  AiStreamBox Component — Shared Page Layout
+This single component handles the complete AI generation UX for every analysis type. Used on every AI feature page.
+// components/ai/AiStreamBox.tsx
+interface AiStreamBoxProps {
+  analysisType: string;          // "financial" | "competitor" | etc.
+  startupId:    string;
+  formFields:   ReactNode;       // feature-specific input fields
+}
+
+const AiStreamBox = ({ analysisType, startupId, formFields }: AiStreamBoxProps) => {
+  const [streamUrl, setStreamUrl] = useState<string | null>(null);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const { text, status, cancel, reset } = useSSE(streamUrl);
+
+  const handleSubmit = async (formData) => {
+    reset();
+    // Step 1: Trigger analysis — exact API from integration guide
+    const res = await api.post(`/api/analysis/${analysisType}/${startupId}`, formData);
+    setJobId(res.data.jobId);
+    setStreamUrl(res.data.streamUrl); // triggers useSSE
+  };
+
+  const fetchFinalResult = async () => {
+    // Step 5: Get final structured result
+    if (!jobId) return;
+    const res = await api.get(`/api/ai/jobs/${jobId}`);
+    return res.data;
+  };
+
+  return (
+    <>
+      <form onSubmit={handleSubmit}>{formFields}</form>
+      <StreamingText text={text} status={status} />
+      <StatusBar status={status} />
+      {status === "done" && <ActionBar onSave={fetchFinalResult} text={text} />}
+    </>
+  );
+};
+
+
+06  WebSocket — Portfolio Live Dashboard
+Exact implementation from the Frontend Integration Guide. Token passed as query param (not header — standard WebSocket limitation). Listens for portfolio_update events.
+
+6.1  Connection Details
+
+6.2  usePortfolioWS Hook — Exact Integration Guide Pattern
+// hooks/usePortfolioWS.ts
+import { useEffect, useRef } from "react";
+import { useAuthStore }     from "@/store/auth.store";
+import { usePortfolioStore } from "@/store/portfolio.store";
+
+export const usePortfolioWS = () => {
+  const wsRef    = useRef<WebSocket | null>(null);
+  const attempts = useRef(0);
+  const { setLiveData, setWsStatus } = usePortfolioStore();
+
+  const connect = () => {
+    const token = useAuthStore.getState().accessToken;
+    if (!token) return;
+
+    // Exact URL from Frontend Integration Guide
+    const ws = new WebSocket(
+      `${import.meta.env.VITE_WS_URL}?token=${token}`
+    );
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      console.log("Connected to Portfolio Live Dashboard");
+      setWsStatus("connected");
+      attempts.current = 0;
+    };
+
+    ws.onmessage = (event) => {
+      const message = JSON.parse(event.data);
+      // Exact event name from Integration Guide
+      if (message.event === "portfolio_update") {
+        setLiveData(message.data); // update Zustand → re-renders UI
+      }
+    };
+
+    ws.onclose = () => {
+      setWsStatus("disconnected");
+      // Exponential backoff: 1s, 2s, 4s, 8s... max 30s
+      const delay = Math.min(1000 * Math.pow(2, attempts.current++), 30000);
+      setTimeout(connect, delay);
+    };
+
+    ws.onerror = () => setWsStatus("error");
+  };
+
+  useEffect(() => {
+    connect();
+    return () => wsRef.current?.close();
+  }, []);
+};
+
+6.3  Portfolio Dashboard Live Panels
+
+
+07  Routing, RBAC & Premium Guards
+
+7.1  Route Map
+
+7.2  ProtectedRoute + Premium Guard
+// router/ProtectedRoute.tsx
+const ProtectedRoute = ({ allowedRoles, requirePremium = false }) => {
+  const { user, isAuthenticated } = useAuthStore();
+
+  if (!isAuthenticated) return <Navigate to="/login" replace />;
+  if (!allowedRoles.includes(user.role)) return <Navigate to="/403" replace />;
+  if (requirePremium && user.tier !== "premium")
+    return <UpgradeModal />; // shown when 403 received from any premium endpoint
+
+  return <Outlet />;
+};
+
+// Also handle 403 from API globally
+// In axios interceptor: if statusCode === 403 → useUIStore.openModal("upgrade")
+
+
+08  Admin Panel
+Full internal visibility into the platform. Admin users see all 9 microservices, AI job queues, user management, and analytics. All admin data auto-refreshes every 30s via TanStack Query refetchInterval.
+
+8.1  Admin Analytics Dashboard
+  Route: /admin/dashboard  |  refetchInterval: 30000  
+
+
+8.2  AI Job Monitor Page
+  Route: /admin/jobs  |  refetchInterval: 10000 — shows all Groq AI jobs from ai-engine-service  
+
+Table Columns: Job ID, Type, User Email, Status (badge), Queue, Created At, Duration, Error (expandable)
+Status Tabs: All / Pending / Processing / Done / Failed — badge count per tab
+Retry Failed: Button calls POST /api/admin/jobs/:jobId/retry — useful when Groq API is temporarily unavailable
+Groq Errors: Failed jobs show Groq error message. Common: rate limit, model timeout — shown as human-readable message from { error, message, statusCode }
+Tip from Master Plan: Check ai-engine-service logs via: npx pm2 logs ai-engine-service — surface a link to this in the admin UI
+
+8.3  Service Health Page
+  Route: /admin/services  |  9 service cards in a 3x3 grid. refetchInterval: 15000  
+
+Each card shows the exact service name, its port from the Master Plan, and real-time health:
+API Gateway (3000) — core routing health
+Auth Service (3001)
+Startup Service (3002)
+Analysis Service (3003)
+Founder Service (3004)
+Investor Service (3005)
+Portfolio Service (3006)
+AI Engine Service (3007) — Groq connection status, queue consumers active
+Notification Service (3008)
+
+
+09  State Management
+
+9.1  Zustand Stores
+
+9.2  TanStack Query — Server State Strategy
+Query Keys: ["startup", startupId], ["investor", "matches"], ["ai", "job", jobId], ["admin", "users", filters]
+staleTime: 5min for dashboard data. 0 for AI job status (always re-fetch). 6hr for market data.
+refetchInterval: 30s for admin dashboard. 10s for job monitor. Disabled when tab is hidden (refetchIntervalInBackground: false).
+Optimistic Updates: useMutation with onMutate -> optimistic update -> onError rollback. Used for: save AI result, add to portfolio, change user tier.
+Prefetch: Prefetch next page of user/job tables on hover over pagination controls.
+
+
+10  Component Library
+
+10.1  shadcn/ui Base Components to Install
+npx shadcn@latest add button card badge table tabs dialog progress
+npx shadcn@latest add toast skeleton select combobox scroll-area separator
+
+10.2  shadcn/ui Usage Map
+
+10.3  Custom Components
+StreamingText: Monospace ScrollArea with live blinking cursor. Auto-scrolls as tokens arrive from EventSource onmessage.
+AiStreamBox: Full AI generation UX: form + trigger POST + useSSE + StreamingText + StatusBar + ActionBar. One component, all features.
+ServiceHealthCard: Card per microservice. Shows port number (from master plan), colored status dot, last ping time, Groq consumer count (for port 3007).
+LiveDot: Pulsing green/yellow/red indicator. Shown in Portfolio header reflecting WebSocket connection state from portfolio.store.
+UpgradeModal: Triggered by 403 from premium endpoints (valuation, M&A). Shows feature locked message and upgrade CTA.
+RBACGate: <RBACGate role="investor" premium> wraps any section. Renders content or UpgradeModal based on user.role and user.tier.
+AiProgressBar: For ROI Simulator only. Fills 0 to 100% as SSE step events arrive. Shows current step label below bar.
+
+
+11  Phased Implementation Roadmap
+
+
+
+12  Developer Quick Reference
+
+npm Packages
+
+CORS Troubleshooting (from Master Plan)
+  Frontend MUST run on http://localhost:5173 — this is the exact value in Backend/.env CORS_ORIGIN  
+
+# If you need a different port, update Backend/.env:
+CORS_ORIGIN=http://localhost:YOUR_PORT
+# Then restart the gateway only:
+npx pm2 restart api-gateway
+
+Port Conflict Reference (Non-Default Ports)
+  WARNING: Redis is on 6380 (not 6379) and RabbitMQ is on 5673 (not 5672). Update any local GUI tools accordingly.  
+
+AI Stuck / Not Streaming Checklist
+Check ai-engine-service: npx pm2 logs ai-engine-service
+Verify Groq API key is set: GROQ_MODEL=llama-3.3-70b-versatile in Backend/.env
+Confirm RabbitMQ is running on port 5673: docker compose ps
+Test the trigger endpoint directly via Swagger: http://localhost:3000/docs
+Use connection_test.html (from backend repo) to validate WebSocket and SSE connections
+
+Performance Checklist
+Code Splitting: All routes: React.lazy() + Suspense. Separate bundles for founder/investor/admin roles.
+SSE Cleanup: useSSE hook closes EventSource in useEffect cleanup. Zero memory leaks on unmount.
+WS Backoff: Exponential backoff on WS close: 1s, 2s, 4s, 8s, max 30s. Max 10 attempts → show manual reconnect.
+Query Dedup: TanStack Query deduplicates parallel requests automatically. No duplicate Groq AI calls.
+Debounce: 300ms debounce on all search/filter inputs (admin user search, startup search combobox).
+Memoization: React.memo on StartupCard, MetricCard. useMemo on Recharts data transforms.

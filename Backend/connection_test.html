@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Strategux API Connection Test</title>
+    <style>
+        body { font-family: system-ui, sans-serif; max-width: 800px; margin: 2rem auto; padding: 0 1rem; }
+        .status { padding: 1rem; border-radius: 4px; margin-bottom: 1rem; }
+        .success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
+        .error { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
+        .loading { background-color: #e2e3e5; color: #383d41; border: 1px solid #d6d8db; }
+        code { background: #f8f9fa; padding: 0.2rem 0.4rem; border-radius: 3px; display: block; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <h1>Strategux Backend Connection Test</h1>
+    <p>This page tests if the backend API Gateway is reachable and responding correctly.</p>
+    
+    <div id="health-check" class="status loading">
+        Connecting to API Gateway...
+    </div>
+
+    <div id="content" style="display:none;">
+        <h3>API Status Response:</h3>
+        <code id="json-response"></code>
+
+        <h3>Next Steps</h3>
+        <ul>
+            <li>If you see a <span style="color:green">green success</span> box, the backend is reachable!</li>
+            <li>If you see a <span style="color:red">red error</span> box, ensure:
+                <ul>
+                    <li>The backend is running (<code>npm run dev</code>)</li>
+                    <li>You are accessing this file via an allowed origin (see <code>.env</code> CORS_ORIGIN)</li>
+                </ul>
+            </li>
+        </ul>
+    </div>
+
+    <script>
+        const API_URL = 'http://localhost:3000';
+
+        async function checkHealth() {
+            const healthDiv = document.getElementById('health-check');
+            const contentDiv = document.getElementById('content');
+            const jsonPre = document.getElementById('json-response');
+
+            try {
+                const res = await fetch(`${API_URL}/health`);
+                if (!res.ok) throw new Error(`HTTP Error: ${res.status}`);
+                
+                const data = await res.json();
+                healthDiv.className = 'status success';
+                healthDiv.innerHTML = '<strong>✅ Connection Successful!</strong><br>Gateway is online and responding.';
+                jsonPre.textContent = JSON.stringify(data, null, 2);
+            } catch (err) {
+                healthDiv.className = 'status error';
+                healthDiv.innerHTML = `<strong>❌ Connection Failed</strong><br>${err.message}<br><br><em>Note: If you are opening this file directly (file://), CORS will block request. Serve this file on localhost via ` + "`npx serve`" + ` or similar.</em>`;
+            } finally {
+                contentDiv.style.display = 'block';
+            }
+        }
+
+        checkHealth();
+    </script>
+</body>
+</html>

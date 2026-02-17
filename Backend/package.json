@@ -1,0 +1,37 @@
+{
+  "name": "strategux-backend",
+  "version": "1.0.0",
+  "description": "Strategux AI - Intelligent Startup Intelligence Platform Backend",
+  "private": true,
+  "workspaces": [
+    "services/*",
+    "shared"
+  ],
+  "scripts": {
+    "dev": "pm2 start ecosystem.config.js",
+    "dev:gateway": "node services/api-gateway/src/index.js",
+    "dev:auth": "node services/auth-service/src/index.js",
+    "dev:startup": "node services/startup-service/src/index.js",
+    "dev:analysis": "node services/analysis-service/src/index.js",
+    "dev:founder": "node services/founder-service/src/index.js",
+    "dev:investor": "node services/investor-service/src/index.js",
+    "dev:portfolio": "node services/portfolio-service/src/index.js",
+    "dev:ai": "node services/ai-engine-service/src/index.js",
+    "dev:notify": "node services/notification-service/src/index.js",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f",
+    "migrate": "node migrations/run.js",
+    "migrate:rollback": "node migrations/rollback.js",
+    "test": "node --test",
+    "lint": "eslint ."
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "dotenv": "^17.3.1",
+    "pg": "^8.18.0",
+    "pm2": "^6.0.14"
+  }
+}

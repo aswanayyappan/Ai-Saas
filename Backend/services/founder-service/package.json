@@ -1,0 +1,18 @@
+{
+    "name": "@strategux/founder-service",
+    "version": "1.0.0",
+    "description": "Strategux Founder Service - capability scoring, team analysis",
+    "main": "src/index.js",
+    "scripts": {
+        "start": "node src/index.js",
+        "dev": "node --watch src/index.js",
+        "test": "node --test test/"
+    },
+    "dependencies": {
+        "@strategux/shared": "file:../../shared",
+        "fastify": "^4.28.0",
+        "@fastify/cors": "^9.0.1",
+        "uuid": "^10.0.0",
+        "dotenv": "^16.4.5"
+    }
+}

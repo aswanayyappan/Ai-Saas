@@ -1,0 +1,500 @@
+﻿STRATEGUX AI
+Backend Implementation Plan
+Microservices · RabbitMQ · Streaming · Clustering
+Internal Tool / Dashboard  |  Node.js (Fastify)  |  v1.0
+01  Executive Summary
+Strategux AI is an intelligent startup intelligence platform serving both founders and investors. This document defines the complete backend implementation strategy using a Node.js (Fastify) microservices architecture, orchestrated with RabbitMQ for async messaging, SSE/WebSocket streaming for real-time AI outputs, and Node.js cluster mode for horizontal CPU scaling.
+The system is designed to be: simple to reason about, fast to ship, and massively optimised for AI-heavy workloads with long-running inference tasks.
+Dimension
+Decision
+Framework
+Fastify (Node.js) - 3x faster than Express, schema-first, low overhead
+Architecture
+Microservices via Docker + API Gateway (Fastify-based)
+Messaging
+RabbitMQ - async AI job queues, event fan-out, dead letter queues
+Streaming
+SSE (Server-Sent Events) for AI token streaming + WebSocket for live dashboards
+Scaling
+Node.js cluster (PM2) + horizontal service replication
+Database
+PostgreSQL (primary) + Redis (cache/sessions) + Pinecone (vector AI)
+Auth
+JWT + Refresh Tokens + Role-Based Access Control (RBAC)
+02  Microservices Architecture
+The backend is split into 9 focused services. Each service owns its data, exposes its API, and communicates via RabbitMQ events or direct HTTP through the API Gateway. No service directly queries another service's database.
+2.1  Service Map
+#
+Service
+Responsibility
+Port
+DB
+1
+api-gateway
+Routing, auth verification, rate limiting, load balancing
+3000
+Redis
+2
+auth-service
+JWT auth, sessions, RBAC, user management
+3001
+PostgreSQL + Redis
+3
+startup-service
+Startup profiles, business plan, market data (Features 1-3)
+3002
+PostgreSQL
+4
+analysis-service
+Financial health, competitor analysis, growth strategy (Features 4-6)
+3003
+PostgreSQL + Redis
+5
+founder-service
+Founder capability scoring, skill gaps, hiring recs (Feature 7)
+3004
+PostgreSQL
+6
+investor-service
+Investor matching, "Why Invest" gen, ROI simulator (Features 8-10)
+3005
+PostgreSQL + Pinecone
+7
+portfolio-service
+Investor portfolio tracking, multi-startup comparison, ROI prediction
+3006
+PostgreSQL + Redis
+8
+ai-engine-service
+All LLM calls, prompt management, token streaming, AI job queue consumer
+3007
+Redis + Pinecone
+9
+notification-service
+Alerts, email, in-app notifications, real-time push
+3008
+Redis
+2.2  Core Design Rules
+Single Responsibility: Each service does one thing. No feature creep across service boundaries.
+Database per Service: Services never share a database. Inter-service data is fetched via events or API calls through the Gateway.
+Stateless Services: All state lives in Redis or PostgreSQL. Services can be killed and restarted freely.
+Async by Default: All AI tasks are enqueued in RabbitMQ. HTTP endpoints return immediately with a job ID.
+Schema-First APIs: All Fastify routes use JSON Schema validation - zero runtime type errors.
+2.3  API Gateway Design
+The API Gateway is the single entry point. It handles:
+JWT validation on every request - no auth logic in downstream services
+Request routing via prefix matching (/api/auth  auth-service, /api/investor  investor-service)
+Rate limiting via Redis sliding window (100 req/min per user, 10 req/min for AI endpoints)
+Request/response logging with correlation IDs for distributed tracing
+Circuit breaker pattern - if a service is down, Gateway returns 503 with cached fallback data
+// Gateway route structure
+GET  /api/startup/*      startup-service:3002
+POST /api/ai/*           ai-engine-service:3007  [rate-limited]
+GET  /api/stream/*       ai-engine-service:3007  [SSE]
+WS   /api/ws/*           portfolio-service:3006  [WebSocket]
+03  RabbitMQ - Message Queue Design
+RabbitMQ decouples AI-heavy tasks from the HTTP request lifecycle. All long-running operations (AI analysis, report generation, investor matching) are processed asynchronously via queues. This ensures HTTP responses remain under 200ms regardless of AI processing time.
+3.1  Exchange & Queue Architecture
+Exchange
+Type
+Queue
+Consumer
+strategux.ai.jobs
+direct
+ai.analysis
+ai-engine-service (clustered workers)
+strategux.ai.jobs
+direct
+ai.investor
+investor-service + ai-engine-service
+strategux.events
+fanout
+events.notify
+notification-service
+strategux.events
+fanout
+events.portfolio
+portfolio-service
+strategux.dlx
+direct
+ai.deadletter
+Retry handler + alert to notification-service
+3.2  Message Flow - AI Job Lifecycle
+    User requests AI analysis    Gateway routes to target service    Service publishes job to RabbitMQ    ai-engine consumes, calls LLM    Streams result via SSE    On complete, publishes result event    notification-service alerts user  
+3.3  Queue Configuration (Optimised)
+Prefetch Count: 5 per consumer - prevents one slow AI job from blocking the worker
+Message TTL: 30 minutes for AI jobs. If not consumed within 30 min  dead letter queue
+Dead Letter Exchange (DLX): Failed messages route to ai.deadletter with original headers. Retry up to 3 times with exponential backoff (1s, 5s, 30s)
+Priority Queues: Premium users get x-max-priority: 10. Free users default to 1.
+Durable Queues: All queues and messages are durable - survive RabbitMQ restarts
+Consumer Concurrency: ai-engine-service runs 4 concurrent consumers per cluster worker
+3.4  Sample Message Schema
+// AI Job Message published to strategux.ai.jobs
+{
+  "jobId":      "uuid-v4",
+  "userId":     "user_abc123",
+  "priority":   5,
+  "type":       "investor_matching" | "why_invest" | "roi_simulation" | ...
+  "payload":    { ...feature-specific data },
+  "streamKey":  "sse:user_abc123:jobId",  // Redis pub key for SSE
+  "createdAt":  "ISO-8601"
+}
+04  Streaming Architecture
+Two streaming mechanisms power Strategux AI's real-time experience. SSE streams AI-generated text token-by-token (like ChatGPT). WebSocket powers live dashboard updates for the investor portfolio view.
+4.1  Server-Sent Events (SSE) - AI Token Streaming
+When a user triggers any AI generation feature (Why Invest, Scenario Simulator, Founder Analysis), the frontend opens an SSE connection. The ai-engine-service streams LLM tokens directly as they arrive from the LLM API.
+  Flow: POST /api/ai/generate  returns { jobId }  GET /api/stream/:jobId  SSE opens  tokens stream  [DONE] event closes connection  
+Redis as SSE Broker: ai-engine publishes tokens to Redis pub/sub channel (sse:{jobId}). Gateway subscribed to channel, pushes to client. Enables multi-instance streaming without sticky sessions.
+Heartbeat: Every 15s, send : keep-alive comment to prevent proxy timeouts
+Reconnect Handling: SSE Last-Event-ID header used to replay missed tokens from Redis stream buffer (10-minute TTL)
+Back-pressure: If client is slow, buffer tokens in Redis list. Flush on reconnect.
+4.2  WebSocket - Live Dashboard (Portfolio Mode)
+The Investor Portfolio Mode requires real-time updates when startup metrics change. WebSocket provides bidirectional, persistent connection for live data push.
+Connection Auth: Authenticate via JWT token as query param on WS upgrade (/api/ws?token=...)
+Room-based subscriptions: Client subscribes to portfolio:{investorId}. Server pushes only relevant updates.
+Redis Adapter: ws-redis adapter ensures WebSocket state is shared across all cluster workers. Any worker can push to any connected client.
+Events emitted: startup.metrics.updated, portfolio.ranking.changed, ai.prediction.ready
+4.3  SSE vs WebSocket Decision Matrix
+Feature
+Protocol
+Reason
+AI text generation
+SSE
+Server-to-client only, simple
+Portfolio live updates
+WebSocket
+Bidirectional subscription control
+Notifications / Alerts
+SSE
+One-way push, reconnects auto
+ROI Simulation progress
+SSE
+Step-by-step progress events
+05  Node.js Clustering & Performance
+Node.js is single-threaded by default. To use all CPU cores and survive memory pressure, each service runs in cluster mode via PM2. For AI-heavy services, worker_threads handle CPU-bound computation without blocking the event loop.
+5.1  PM2 Cluster Configuration
+// ecosystem.config.js
+module.exports = { apps: [
+  { name: "api-gateway",      script: "dist/gateway/index.js",  instances: 2,              exec_mode: "cluster" },
+  { name: "ai-engine",        script: "dist/ai/index.js",       instances: "max",          exec_mode: "cluster" },
+  { name: "investor-service", script: "dist/investor/index.js", instances: 4,              exec_mode: "cluster" },
+  { name: "startup-service",  script: "dist/startup/index.js",  instances: 2,              exec_mode: "cluster" },
+  { name: "portfolio-svc",    script: "dist/portfolio/index.js", instances: 2,             exec_mode: "cluster" },
+  // Memory limits + auto-restart
+  // max_memory_restart: "512M" on all services
+]}
+5.2  Worker Threads for CPU-Bound Tasks
+The ROI Scenario Simulator and Startup Valuation AI run Monte Carlo simulations - CPU-intensive work. These run in worker_threads to avoid blocking the Fastify event loop.
+// investor-service/workers/roi-simulator.worker.js
+const { workerData, parentPort } = require("worker_threads");
+// Run Monte Carlo simulation on workerData.payload
+// Post partial results back as progress events
+parentPort.postMessage({ type: "progress", step: i, result: partial });
+parentPort.postMessage({ type: "done", result: final });
+5.3  Performance Optimisation Checklist
+Optimisation
+Implementation
+Impact
+Redis Caching
+Cache investor match results (TTL: 1hr), startup scores (TTL: 30min), market data (TTL: 6hr)
+90% DB reads  cache
+Connection Pooling
+pg-pool: max 20 connections per service. RabbitMQ: amqplib channel pool, max 10 channels per worker
+~60% faster DB ops
+Fastify Schema Validation
+JSON Schema on all routes - compiled to fast validators at startup. Zero runtime parsing overhead
+3x faster than Express
+LLM Response Caching
+Hash prompt + params  Redis key. Identical AI requests return cached response. TTL: 2 hours.
+Skip LLM cost entirely
+Pagination
+Cursor-based pagination on all list endpoints. No OFFSET queries on large tables.
+Constant O(1) page time
+Compression
+@fastify/compress with brotli for API responses > 1KB. Reduces payload 60-80%.
+Faster client load
+DB Indexes
+Index on: users.email, startups.founder_id, investors.risk_profile, jobs.status + created_at
+10-100x query speed
+06  Feature Implementation Mapping
+Each of the 10 platform features maps to a specific service, RabbitMQ queue, and streaming type. This table is the developer's reference for building each feature.
+#
+Feature
+Service
+Queue
+Stream
+Cache TTL
+1
+Startup Profile & Registration
+startup-service
+-
+-
+None
+2
+Business Plan Analyzer
+startup-service + ai-engine
+ai.analysis
+SSE
+2 hours
+3
+Market Intelligence Dashboard
+startup-service
+ai.analysis
+SSE
+6 hours
+4
+Financial Health Analyzer
+analysis-service + ai-engine
+ai.analysis
+SSE
+30 min
+5
+Competitor Analysis AI
+analysis-service + ai-engine
+ai.analysis
+SSE
+1 hour
+6
+Growth Strategy Recommender
+analysis-service + ai-engine
+ai.analysis
+SSE
+1 hour
+7
+Founder Capability Analyzer
+founder-service + ai-engine
+ai.analysis
+SSE
+24 hours
+8
+Investor Matching AI
+investor-service + ai-engine
+ai.investor
+SSE
+1 hour
+9
+"Why Invest?" Auto Generator
+investor-service + ai-engine
+ai.investor
+SSE
+2 hours
+10
+ROI Scenario Simulator
+investor-service (worker_thread)
+ai.investor
+SSE progress
+30 min
+?
+Startup Portfolio Mode
+portfolio-service
+events.portfolio
+WebSocket
+5 min
+?
+Startup Valuation AI
+investor-service + ai-engine
+ai.investor
+SSE
+1 hour
+?
+Industry Trend Warnings
+analysis-service + ai-engine
+events.notify
+SSE push
+6 hours
+07  Database Design
+7.1  PostgreSQL - Core Schema (Key Tables)
+Table
+Key Columns
+Notes
+users
+id, email, role, tier, created_at
+role: founder|investor|admin. tier: free|premium
+startups
+id, founder_id, name, industry, stage, valuation
+Index on founder_id, industry
+investors
+id, user_id, risk_profile, industries[], capital_range
+industries stored as PostgreSQL array. Index on risk_profile
+ai_jobs
+id, user_id, type, status, payload, result, error, created_at
+status: pending|processing|done|failed. Index on status+created_at
+founder_scores
+id, startup_id, skill_gaps[], team_score, hiring_recs[]
+Arrays stored as JSONB for flexible structure
+investor_matches
+id, startup_id, investor_id, match_score, match_reasons[]
+Computed by ai-engine, cached 1hr in Redis
+portfolio_entries
+id, investor_id, startup_id, invested_amount, entry_date
+Used by portfolio-service for live tracking
+why_invest_docs
+id, startup_id, points[], generated_at, version
+Versioned - regenerate monthly. Cache 2hrs in Redis
+7.2  Redis Key Strategy
+cache:investor_match:{startupId}        JSON, TTL 3600s
+cache:why_invest:{startupId}             JSON, TTL 7200s
+cache:market_data:{industry}             JSON, TTL 21600s
+session:{userId}                         JWT refresh token, TTL 7 days
+rate_limit:{userId}:{windowStart}        counter, TTL 60s
+sse:stream:{jobId}                       Redis List (token buffer), TTL 600s
+ws:room:portfolio:{investorId}           Set of socket IDs
+7.3  Pinecone Vector DB (AI Matching)
+Investor Matching AI uses vector embeddings. Startup profiles and investor preferences are embedded with a text-embedding model and stored in Pinecone. Matching is a nearest-neighbor search (top-k investors for a startup).
+Index: strategux-investors - 1536 dimensions (OpenAI ada-002 embeddings)
+Metadata: risk_profile, industries, capital_min, capital_max stored as filterable metadata
+Query: Embed startup description  query Pinecone with metadata filters  return top 10 investor IDs  fetch full profiles from PostgreSQL
+08  Auth, Security & RBAC
+8.1  Authentication Flow
+  POST /api/auth/login  auth-service validates credentials  issues JWT (15min) + Refresh Token (7 days, stored in Redis)  client stores JWT in memory (NOT localStorage) + Refresh Token in httpOnly cookie  
+Access Token: JWT, 15-minute expiry. Contains: userId, role, tier. Verified by API Gateway on every request.
+Refresh Token: Opaque UUID, stored in Redis. 7-day TTL. httpOnly + Secure + SameSite=Strict cookie.
+Token Rotation: Every refresh generates a new refresh token and invalidates the old one. Detects token theft.
+Logout: Deletes refresh token from Redis. JWT expires naturally (15min max).
+8.2  RBAC - Role Permissions
+Endpoint Group
+Founder (free)
+Founder (premium)
+Investor
+Startup profile CRUD
+√
+√
+?
+Business Plan Analyzer
+3/month
+Unlimited
+?
+Founder Capability Score
+1/month
+Unlimited
+?
+Investor Matching AI
+?
+√
+View matches
+"Why Invest?" Generator
+?
+√
+?
+ROI Simulator
+?
+√
+√
+Portfolio Mode
+?
+?
+√ Full access
+Premium Features (Valuation, M&A)
+?
+?
+Investor Premium only
+8.3  Security Hardening
+Input Validation: Fastify JSON Schema validates 100% of inputs. No raw user data ever reaches SQL or AI prompts unsanitized.
+SQL Injection: pg parameterized queries only. ORM option: Drizzle ORM (lightweight, type-safe).
+Prompt Injection: AI prompts wrap user input in XML delimiters: <user_input>{...}</user_input>. Detects jailbreak attempts via pattern matching before queuing.
+Rate Limiting: Redis sliding window: 100 req/min general, 10 req/min AI endpoints, 5 req/min auth endpoints.
+CORS: Strict allowlist of frontend origins. No wildcard.
+Secrets: All secrets via environment variables. Never hardcoded. Use dotenv-vault or AWS Secrets Manager for production.
+09  Phased Implementation Roadmap
+Phase
+Timeline
+Deliverables
+Priority
+Phase 1
+Weeks 1-2
+Infrastructure: Docker Compose setup, RabbitMQ, Redis, PostgreSQL, PM2 config. API Gateway skeleton. Auth service (JWT + RBAC). CI/CD pipeline (GitHub Actions).
+CRITICAL
+Phase 2
+Weeks 3-4
+Core services: startup-service (Features 1-3), analysis-service (Features 4-6). Basic AI job queue consumer in ai-engine. SSE streaming endpoint. PostgreSQL schema + migrations.
+HIGH
+Phase 3
+Weeks 5-6
+Investor features: founder-service (Feature 7), investor-service (Features 8-10). Pinecone vector matching. worker_threads ROI simulator. SSE streaming for all AI features. Redis caching layer.
+HIGH
+Phase 4
+Weeks 7-8
+Portfolio Mode: portfolio-service, WebSocket live dashboard, Redis WS adapter, multi-startup comparison API, ROI prediction AI. RabbitMQ fanout events for real-time portfolio updates.
+MEDIUM
+Phase 5
+Weeks 9-10
+Premium features: Startup Valuation AI, M&A engine, Global market expansion predictor, Industry trend early warning (scheduled jobs). Dead letter queue + retry logic. Full PM2 clustering config.
+MEDIUM
+Phase 6
+Weeks 11-12
+Production hardening: Load testing (k6), security audit, query optimization, index tuning, monitoring setup (Grafana + Prometheus), API documentation (Swagger), integration tests.
+LAUNCH
+10  Infrastructure, DevOps & Monitoring
+10.1  Docker Compose (Development)
+services:
+  rabbitmq:  rabbitmq:3-management    # Port 5672 + 15672 mgmt UI
+  redis:     redis:7-alpine            # Port 6379
+  postgres:  postgres:16-alpine        # Port 5432
+  pinecone:  (managed cloud service)
+  api-gateway, auth-service, startup-service,
+  analysis-service, founder-service, investor-service,
+  portfolio-service, ai-engine-service, notification-service
+10.2  Environment Variables (Per Service)
+DATABASE_URL=postgresql://user:pass@postgres:5432/strategux_{service}
+REDIS_URL=redis://redis:6379
+RABBITMQ_URL=amqp://user:pass@rabbitmq:5672
+JWT_SECRET=<256-bit-secret>
+OPENAI_API_KEY=<key>
+PINECONE_API_KEY=<key>
+NODE_ENV=production
+10.3  Monitoring Stack
+Metrics: Prometheus scrapes all Fastify services (via fastify-metrics plugin). Grafana dashboards for: RabbitMQ queue depth, AI job latency, Redis hit rate, HTTP p95/p99 latency.
+Logging: Pino (built into Fastify) - structured JSON logs. Collected by Loki  displayed in Grafana.
+Alerting: Alert when: queue depth > 1000 (RabbitMQ backlog), AI job failure rate > 5%, p99 latency > 2s, Redis memory > 80%.
+Distributed Tracing: Correlation ID (UUID) injected at Gateway, passed via x-correlation-id header through all services. Logged on every request.
+11  Developer Quick Reference
+Key npm Packages (Per Service)
+Package
+Purpose
+fastify
+HTTP framework - schema-first, 3x faster than Express
+@fastify/jwt
+JWT verify/sign plugin for Fastify
+@fastify/cors, compress, helmet
+Security & performance plugins
+amqplib
+RabbitMQ client - publish/consume/confirm
+ioredis
+Redis client - pub/sub, caching, sessions
+pg + pg-pool
+PostgreSQL with connection pooling
+drizzle-orm
+Lightweight, type-safe SQL ORM. Optional alternative to raw pg.
+openai
+LLM API client (streaming + embeddings)
+@pinecone-database/pinecone
+Vector database for investor matching
+pm2
+Process manager - cluster mode, auto-restart, monitoring
+pino
+Fast structured JSON logger (built into Fastify)
+zod
+Runtime schema validation (use with Fastify JSON Schema or alone)
+uuid
+UUID v4 generation for jobIds, correlationIds
+Folder Structure (Per Service)
+/services/{service-name}/
+  src/
+    routes/         # Fastify route definitions + JSON schemas
+    handlers/       # Business logic (called by routes)
+    services/       # DB queries, external API calls
+    consumers/      # RabbitMQ message consumers
+    publishers/     # RabbitMQ message publishers
+    workers/        # worker_threads scripts
+    plugins/        # Fastify plugins (auth, db, redis, rabbit)
+    schemas/        # JSON Schema definitions
+    utils/          # Shared helpers
+  test/             # Integration + unit tests
+  dist/             # Compiled output
+  Dockerfile
+RabbitMQ Setup Checklist
+Create exchanges: strategux.ai.jobs (direct), strategux.events (fanout), strategux.dlx (direct)
+Create queues: ai.analysis, ai.investor, events.notify, events.portfolio, ai.deadletter
+Bind ai.deadletter to strategux.dlx, set x-dead-letter-exchange on main queues
+Enable RabbitMQ Management Plugin for local monitoring
+Enable publisher confirms on all producers (amqplib channel.confirm)
